@@ -330,7 +330,7 @@ pub async fn get_token_context(token: &str, app_id: &str, config: &AuthConfig, c
         }
         return Ok(ctx);
     }
-    // expire 段存在时按原逻辑滑动续期，值本身不变
+    // TODO: 滑动续期改用 EXPIRE，只更新 TTL，避免并发切租户后写回旧绑定。返回 0 时按 token 已失效处理。
     if let Some(ex_sec) = token_parts.renewal_expire_sec {
         cache_client.set_ex(&format!("{}{}", config.cache_key_token_info, token), &token_value, ex_sec as u64).await?;
     }

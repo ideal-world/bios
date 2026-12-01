@@ -103,6 +103,7 @@ impl IamIdentCacheServ {
     /// 直接改写 `token:info` 值的第 4 段，保持原 TTL 与 expire 不变。
     pub async fn rebind_token_tenant(token: &str, tenant_id: &str, funs: &TardisFunsInst) -> TardisResult<()> {
         let token_key = format!("{}{}", funs.conf::<IamConfig>().cache_key_token_info_, token);
+        // TODO: 重绑改用 SET key value XX KEEPTTL，原子保留现有到期时间。读取或更新时 key 已消失则返回 token 失效错误。
         let Some(token_info) = funs.cache().get(&token_key).await? else {
             // token 已失效，无需重绑
             return Ok(());
@@ -115,6 +116,7 @@ impl IamIdentCacheServ {
         if ttl > 0 && ttl < MAX_REASONABLE_TTL_SEC {
             funs.cache().set_ex(&token_key, &new_value, ttl as u64).await?;
         } else {
+            // TODO: 切租户时 TTL 可能为 0，此处 SET 会清除到期时间，使即将过期的 token 永久有效。补充该边界的回归测试。
             funs.cache().set(&token_key, &new_value).await?;
         }
         Ok(())
