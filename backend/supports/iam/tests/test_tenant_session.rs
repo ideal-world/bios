@@ -103,5 +103,61 @@ async fn test_tenant_session_isolation() -> TardisResult<()> {
     .await?;
     assert_eq!(legacy_ctx.own_paths, "tenant_legacy");
     assert_eq!(legacy_ctx.roles, vec!["role_legacy"]);
+
+    // 平台层：token 租户段为空，上下文写入 tenant:、应用写入 app::{app_id}
+    let platform_token = "token_platform";
+    funs.cache()
+        .set(
+            &format!("{}{}", funs.conf::<IamConfig>().cache_key_token_info_, platform_token),
+            &format!("TokenDefault,{account_id},,"),
+        )
+        .await?;
+    IamIdentCacheServ::add_contexts(
+        &IamAccountInfoResp {
+            account_id: account_id.to_string(),
+            account_name: "test".to_string(),
+            token: platform_token.to_string(),
+            refresh_token: None,
+            access_token: None,
+            roles: HashMap::from([("role_platform".to_string(), "role_platform".to_string())]),
+            groups: HashMap::new(),
+            apps: vec![bios_iam::basic::dto::iam_account_dto::IamAccountAppInfoResp {
+                app_id: "app1".to_string(),
+                app_name: "app1".to_string(),
+                app_kind: bios_iam::basic::dto::iam_app_dto::IamAppKind::Product,
+                app_own_paths: format!("{tenant_a}/app1"),
+                app_icon: "".to_string(),
+                roles: HashMap::from([("app_role".to_string(), "app_role".to_string())]),
+                groups: HashMap::new(),
+            }],
+        },
+        "",
+        &funs,
+    )
+    .await?;
+
+    let platform_ctx = IamIdentCacheServ::get_context(
+        &IamContextFetchReq {
+            token: platform_token.to_string(),
+            app_id: None,
+        },
+        &funs,
+    )
+    .await?;
+    assert_eq!(platform_ctx.own_paths, "");
+    assert_eq!(platform_ctx.roles, vec!["role_platform"]);
+
+    let platform_app_ctx = IamIdentCacheServ::get_context(
+        &IamContextFetchReq {
+            token: platform_token.to_string(),
+            app_id: Some("app1".to_string()),
+        },
+        &funs,
+    )
+    .await?;
+    // 平台层应用上下文写入 `app::{app_id}`，能按 (平台, app) 正确命中
+    assert_eq!(platform_app_ctx.own_paths, format!("{tenant_a}/app1"));
+    // 注意：`get_context` 只返回该分片本身，不合并租户角色；合并逻辑在 Auth 侧
+    assert_eq!(platform_app_ctx.roles, vec!["app_role"]);
     Ok(())
 }

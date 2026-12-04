@@ -106,6 +106,11 @@ field 命名函数在两侧保持一致：
 
 写入时还会**清理本租户已失效的应用 field**（先 `hkeys` 再按前缀比对），避免取消应用授权后仍命中旧权限。
 
+> 平台分片（`tenant:` / `app::{app_id}`）的 app 列表必须是「账号直接关联 ∪ Project 应用 ∪ 集合授权应用」的并集。
+> 该分片会被写两次（登录时同步一次、`add_all_porject_auth` 异步补一次），若两次列表不同源，
+> 第二次的清理逻辑会删掉第一次写入的 `app::{app_id}`，表现为平台会话访问应用时找不到上下文。
+> 见 [iam_cert_serv.rs](../backend/supports/iam/src/basic/serv/iam_cert_serv.rs) 的 `add_all_porject_auth`。
+
 ### 3.3 切换租户只重绑当前 token
 
 `PUT /iam/cp/token/switch`（[iam_cp_cert_api.rs:592](../backend/supports/iam/src/console_passport/api/iam_cp_cert_api.rs#L592)）语义保持「token 不变」，新增两点：

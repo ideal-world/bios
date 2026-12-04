@@ -71,6 +71,31 @@ async fn test_tenant_bound_token_context() -> TardisResult<()> {
     assert_eq!(app_ctx_b.own_paths, "tenant_b/app1");
     assert_eq!(app_ctx_b.roles, vec!["app_role_tenant_b", "role_b"]);
 
+    // 平台层：租户段为空串，读 `tenant:` 与 `app::{app_id}`
+    cache
+        .set(&format!("{}token_platform", config.cache_key_token_info), &build_token_info("TokenDefault", account_id, None, Some("")))
+        .await?;
+    cache
+        .hset(
+            &account_key,
+            &account_tenant_context_field(""),
+            &format!("{{\"own_paths\":\"\",\"owner\":\"{account_id}\",\"roles\":[\"role_platform\"],\"groups\":[]}}"),
+        )
+        .await?;
+    cache
+        .hset(
+            &account_key,
+            &account_app_context_field("", "app1"),
+            &format!("{{\"own_paths\":\"tenant_a/app1\",\"owner\":\"{account_id}\",\"roles\":[\"app_role_platform\"],\"groups\":[]}}"),
+        )
+        .await?;
+    let platform_ctx = auth_kernel_serv::get_token_context("token_platform", "", &config, &cache).await?;
+    assert_eq!(platform_ctx.own_paths, "");
+    assert_eq!(platform_ctx.roles, vec!["role_platform"]);
+    let platform_app_ctx = auth_kernel_serv::get_token_context("token_platform", "app1", &config, &cache).await?;
+    assert_eq!(platform_app_ctx.own_paths, "tenant_a/app1");
+    assert_eq!(platform_app_ctx.roles, vec!["app_role_platform", "role_platform"]);
+
     // 没有租户绑定的旧 token 回退到账号级共享字段
     cache.set(&format!("{}token_legacy", config.cache_key_token_info), &format!("TokenDefault,{account_id}")).await?;
     let legacy_ctx = auth_kernel_serv::get_token_context("token_legacy", "", &config, &cache).await?;
