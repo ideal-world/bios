@@ -100,9 +100,9 @@ impl IamIdentCacheServ {
     }
 
     pub async fn delete_token_by_token(token: &str, ip: Option<String>, funs: &TardisFunsInst) -> TardisResult<()> {
+        log::trace!("delete token: token={}", token);
         if let Some(token_info) = super::iam_login_refresh_serv::revoke(token, funs).await? {
             let iam_item_id = token_info.split(',').nth(1).unwrap_or("");
-            Self::delete_double_auth(iam_item_id, funs).await?;
 
             let mut mock_ctx = TardisContext::default();
             if let Ok(account_context) = Self::get_account_context(iam_item_id, "", funs).await {

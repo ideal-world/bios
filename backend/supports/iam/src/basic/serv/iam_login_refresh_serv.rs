@@ -7,7 +7,7 @@ use tardis::basic::{dto::TardisContext, error::TardisError, result::TardisResult
 use tardis::cache::{self, aio::MultiplexedConnection, AsyncCommands, Pipeline};
 use tardis::{TardisFuns, TardisFunsInst};
 
-use super::{iam_account_serv::IamAccountServ, iam_cert_serv::IamCertServ, iam_tenant_serv::IamTenantServ};
+use super::{iam_account_serv::IamAccountServ, iam_cert_serv::IamCertServ, iam_key_cache_serv::IamIdentCacheServ, iam_tenant_serv::IamTenantServ};
 use crate::basic::dto::{iam_cert_dto::IamLoginRefreshResp, iam_filer_dto::IamAccountFilterReq};
 use crate::iam_config::IamConfig;
 use crate::iam_constants::IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX;
@@ -194,6 +194,9 @@ pub(crate) async fn exchange(secret: &str, funs: &TardisFunsInst) -> TardisResul
 
 pub(crate) async fn switch_tenant(access: &str, tenant: &str, funs: &TardisFunsInst) -> TardisResult<()> {
     let config = funs.conf::<IamConfig>();
+    if !config.login_refresh_token_enabled {
+        return Ok(());
+    }
     let index = format!("{}{access}", config.cache_key_login_access_);
     let access_key = format!("{}{access}", config.cache_key_token_info_);
     for _ in 0..config.login_refresh_max_attempts.get() {
@@ -219,8 +222,21 @@ pub(crate) async fn switch_tenant(access: &str, tenant: &str, funs: &TardisFunsI
 
 pub(crate) async fn revoke(access: &str, funs: &TardisFunsInst) -> TardisResult<Option<String>> {
     let config = funs.conf::<IamConfig>();
-    let index = format!("{}{access}", config.cache_key_login_access_);
     let access_key = format!("{}{access}", config.cache_key_token_info_);
+    if !config.login_refresh_token_enabled {
+        let info = funs.cache().get(&access_key).await?;
+        if let Some(token_info) = &info {
+            let account = token_info.split(',').nth(1).unwrap_or("");
+            funs.cache().del(&access_key).await?;
+            funs.cache().del(&format!("{IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX}{access}")).await?;
+            IamIdentCacheServ::delete_double_auth(account, funs).await?;
+            funs.cache().hdel(&format!("{}{account}", config.cache_key_account_rel_), access).await?;
+        } else {
+            funs.cache().del(&format!("{IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX}{access}")).await?;
+        }
+        return Ok(info);
+    }
+    let index = format!("{}{access}", config.cache_key_login_access_);
     for _ in 0..config.login_refresh_max_attempts.get() {
         let mut conn = funs.cache().cmd().await?;
         watch(&mut conn, &[&index, &access_key]).await?;
@@ -239,6 +255,11 @@ pub(crate) async fn revoke(access: &str, funs: &TardisFunsInst) -> TardisResult<
             tx.hdel(format!("{}{account}", config.cache_key_account_rel_), access).ignore();
         }
         if commit(&tx, &mut conn).await? {
+            drop(conn);
+            if let Some(token_info) = &info {
+                let account = token_info.split(',').nth(1).unwrap_or("");
+                IamIdentCacheServ::delete_double_auth(account, funs).await?;
+            }
             return Ok(info);
         }
     }
@@ -247,6 +268,16 @@ pub(crate) async fn revoke(access: &str, funs: &TardisFunsInst) -> TardisResult<
 
 pub(crate) async fn revoke_account(account: &str, funs: &TardisFunsInst) -> TardisResult<()> {
     let config = funs.conf::<IamConfig>();
+    if !config.login_refresh_token_enabled {
+        let tokens = funs.cache().hgetall(format!("{}{}", config.cache_key_account_rel_, account).as_str()).await?;
+        for (token, _) in tokens.iter() {
+            funs.cache().del(format!("{}{}", config.cache_key_token_info_, token).as_str()).await?;
+            funs.cache().del(format!("{}{}", IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX, token).as_str()).await?;
+        }
+        funs.cache().del(format!("{}{}", config.cache_key_account_rel_, account).as_str()).await?;
+        funs.cache().del(format!("{}{}", config.cache_key_account_info_, account).as_str()).await?;
+        return Ok(());
+    }
     let slots = format!("{}{account}", config.cache_key_account_rel_);
     for _ in 0..config.login_refresh_max_attempts.get() {
         let mut conn = funs.cache().cmd().await?;

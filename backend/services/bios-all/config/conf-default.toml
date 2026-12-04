@@ -1,5 +1,6 @@
 [cs]
 [csm.iam]
+# Disabling does not revoke existing refresh sessions; they may work again if re-enabled.
 login_refresh_token_enabled = false
 login_refresh_token_ttl_sec = 604800
 # Maximum attempts for a login session Redis transaction (must be positive).

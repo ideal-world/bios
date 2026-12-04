@@ -36,6 +36,58 @@ async fn refresh(secret: &Value) -> TardisResult<Value> {
     request(Method::POST, "/iam/cp/token/refresh", &json!({"refresh_token": secret})).await
 }
 
+async fn legacy_lifecycle(legacy: &Value, credentials: &Value) -> TardisResult<()> {
+    let funs = iam_constants::get_tardis_inst();
+    let config = funs.conf::<IamConfig>();
+    let legacy_token = legacy["data"]["token"].as_str().unwrap();
+    let account = legacy["data"]["account_id"].as_str().unwrap();
+    let legacy_index = format!("{}{legacy_token}", config.cache_key_login_access_);
+    funs.cache().hset(&legacy_index, "sentinel", "untouched").await?;
+    let legacy_context = IamIdentCacheServ::get_context(
+        &IamContextFetchReq {
+            token: legacy_token.into(),
+            app_id: None,
+        },
+        &funs,
+    )
+    .await?;
+    let app = Route::new().nest("/iam", OpenApiService::new(IamCpCertApi, "login", "1")).with(UniformError);
+    let switch = Request::builder()
+        .method(Method::PUT)
+        .uri("/iam/cp/token/switch".parse().unwrap())
+        .header("Content-Type", "application/json")
+        .header("Tardis-Context", TardisFuns::crypto.base64.encode(TardisFuns::json.obj_to_string(&legacy_context)?))
+        .body(Body::from_json(&json!({"token": legacy_token})).unwrap());
+    let switched: Value = Box::pin(app.get_response(switch)).await.into_body().into_json().await.unwrap();
+    assert_eq!(switched["code"], "200");
+    assert_eq!(switched["data"]["token"], legacy_token);
+    assert_eq!(funs.cache().hget(&legacy_index, "sentinel").await?.as_deref(), Some("untouched"));
+    let double_auth_key = format!("{}{account}", config.cache_key_double_auth_info);
+    let metadata_key = format!("{}{legacy_token}", iam_constants::IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX);
+    IamIdentCacheServ::add_double_auth(account, &funs).await?;
+    funs.cache().set(&metadata_key, "metadata").await?;
+    IamIdentCacheServ::delete_token_by_token(legacy_token, None, &funs).await?;
+    assert!(funs.cache().get(&format!("{}{legacy_token}", config.cache_key_token_info_)).await?.is_none());
+    assert!(funs.cache().hget(&format!("{}{account}", config.cache_key_account_rel_), legacy_token).await?.is_none());
+    assert!(!funs.cache().exists(&double_auth_key).await?);
+    assert!(!funs.cache().exists(&metadata_key).await?);
+    assert_eq!(funs.cache().hget(&legacy_index, "sentinel").await?.as_deref(), Some("untouched"));
+    funs.cache().set(&metadata_key, "metadata").await?;
+    IamIdentCacheServ::delete_token_by_token(legacy_token, None, &funs).await?;
+    assert!(!funs.cache().exists(&metadata_key).await?);
+
+    let legacy_account = request(Method::PUT, "/iam/cp/login/userpwd", credentials).await?["data"].clone();
+    let account_token = legacy_account["token"].as_str().unwrap();
+    let account_index = format!("{}{account_token}", config.cache_key_login_access_);
+    funs.cache().hset(&account_index, "sentinel", "untouched").await?;
+    IamIdentCacheServ::delete_tokens_and_contexts_by_account_id(account, None, &funs).await?;
+    assert!(funs.cache().get(&format!("{}{account_token}", config.cache_key_token_info_)).await?.is_none());
+    assert!(!funs.cache().exists(&format!("{}{account}", config.cache_key_account_rel_)).await?);
+    assert!(!funs.cache().exists(&format!("{}{account}", config.cache_key_account_info_)).await?);
+    assert_eq!(funs.cache().hget(&account_index, "sentinel").await?.as_deref(), Some("untouched"));
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires Docker for isolated PostgreSQL, Redis and RabbitMQ"]
 async fn passport_refresh_lifecycle() -> TardisResult<()> {
@@ -78,13 +130,13 @@ async fn lifecycle() -> TardisResult<()> {
     let legacy = login().await?;
     assert_eq!(legacy["code"], "200");
     assert!(legacy["data"].get("refresh_token").is_none());
-
+    Box::pin(legacy_lifecycle(&legacy, &credentials)).await?;
+    let funs = iam_constants::get_tardis_inst();
     enable(true).await?;
     let mut custom_prefixes = TardisFuns::clone_config();
     custom_prefixes.cs.get_mut("iam").unwrap()["cache_key_login_session_"] = json!("test:login:session:");
     custom_prefixes.cs.get_mut("iam").unwrap()["cache_key_login_access_"] = json!("test:login:access:");
     TardisFuns::hot_reload(custom_prefixes).await?;
-    let funs = iam_constants::get_tardis_inst();
     let config = funs.conf::<IamConfig>();
     let login_data = login().await?["data"].clone();
     let token = login_data["token"].as_str().unwrap();
@@ -137,9 +189,13 @@ async fn lifecycle() -> TardisResult<()> {
 
     let data = login().await?["data"].clone();
     let token = data["token"].as_str().unwrap();
+    let account = data["account_id"].as_str().unwrap();
+    let double_auth_key = format!("{}{account}", config.cache_key_double_auth_info);
+    IamIdentCacheServ::add_double_auth(account, &funs).await?;
     funs.cache().del(&format!("{}{token}", config.cache_key_token_info_)).await?;
     IamIdentCacheServ::delete_token_by_token(token, None, &funs).await?;
     assert_ne!(refresh(&data["refresh_token"]).await?["code"], "200");
+    assert!(!funs.cache().exists(&double_auth_key).await?);
 
     let data = login().await?["data"].clone();
     let (left, right) = tokio::join!(refresh(&data["refresh_token"]), refresh(&data["refresh_token"]));

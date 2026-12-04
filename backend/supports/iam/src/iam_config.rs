@@ -118,6 +118,7 @@ pub struct IamConfig {
     pub crypto_pri_key: String,
 
     /// Allow interactive logins to issue and exchange refresh tokens.
+    /// Disabling uses legacy session operations and does not revoke existing refresh sessions.
     pub login_refresh_token_enabled: bool,
     /// Absolute refresh lifetime, measured from login (seconds).
     pub login_refresh_token_ttl_sec: u32,
