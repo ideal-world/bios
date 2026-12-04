@@ -27,7 +27,7 @@ use crate::basic::serv::iam_app_serv::IamAppServ;
 use crate::basic::serv::iam_cert_serv::IamCertServ;
 use crate::basic::serv::iam_rel_serv::IamRelServ;
 use crate::iam_config::IamConfig;
-use crate::iam_constants::{self, IAM_AVATAR, IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX};
+use crate::iam_constants::{self, IAM_AVATAR};
 use crate::iam_enumeration::{IamCertTokenKind, IamRelKind};
 #[derive(Serialize)]
 struct IamCacheExtraRoleInfoValue {
@@ -100,13 +100,9 @@ impl IamIdentCacheServ {
     }
 
     pub async fn delete_token_by_token(token: &str, ip: Option<String>, funs: &TardisFunsInst) -> TardisResult<()> {
-        log::trace!("delete token: token={}", token);
-        if let Some(token_info) = funs.cache().get(format!("{}{}", funs.conf::<IamConfig>().cache_key_token_info_, token).as_str()).await? {
+        if let Some(token_info) = super::iam_login_refresh_serv::revoke(token, funs).await? {
             let iam_item_id = token_info.split(',').nth(1).unwrap_or("");
-            funs.cache().del(format!("{}{}", funs.conf::<IamConfig>().cache_key_token_info_, token).as_str()).await?;
-            funs.cache().del(format!("{}{}", IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX, token).as_str()).await?;
             Self::delete_double_auth(iam_item_id, funs).await?;
-            funs.cache().hdel(format!("{}{}", funs.conf::<IamConfig>().cache_key_account_rel_, iam_item_id).as_str(), token).await?;
 
             let mut mock_ctx = TardisContext::default();
             if let Ok(account_context) = Self::get_account_context(iam_item_id, "", funs).await {
@@ -148,8 +144,6 @@ impl IamIdentCacheServ {
             .await;
 
             mock_ctx.execute_task().await?;
-        } else {
-            funs.cache().del(format!("{}{}", IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX, token).as_str()).await?;
         }
         Ok(())
     }
@@ -320,13 +314,7 @@ impl IamIdentCacheServ {
 
     pub async fn delete_tokens_and_contexts_by_account_id(account_id: &str, ip: Option<String>, funs: &TardisFunsInst) -> TardisResult<()> {
         log::trace!("delete tokens and contexts: account_id={}", account_id);
-        let tokens = funs.cache().hgetall(format!("{}{}", funs.conf::<IamConfig>().cache_key_account_rel_, account_id).as_str()).await?;
-        for (token, _) in tokens.iter() {
-            funs.cache().del(format!("{}{}", funs.conf::<IamConfig>().cache_key_token_info_, token).as_str()).await?;
-            funs.cache().del(format!("{}{}", IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX, token).as_str()).await?;
-        }
-        funs.cache().del(format!("{}{}", funs.conf::<IamConfig>().cache_key_account_rel_, account_id).as_str()).await?;
-        funs.cache().del(format!("{}{}", funs.conf::<IamConfig>().cache_key_account_info_, account_id).as_str()).await?;
+        super::iam_login_refresh_serv::revoke_account(account_id, funs).await?;
         // 临时产品授权没有下次登录的重建来源，不在下线时删除，只能由 CI 回收。
         // 临时产品授权不在下线时删除。账号上下文下次登录会重建，临时产品记录没有重建来源，只能由 CI 回收。
 

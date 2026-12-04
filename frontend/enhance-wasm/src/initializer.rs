@@ -76,6 +76,8 @@ fn init_behavior(strict_security_mode: bool, _service_url: &str) -> TardisResult
     }
     crate::constants::init_session_config(crate::constants::SessionConfig {
         token: None,
+        refresh_token: None,
+        login_id: None,
         double_auth_last_time: 0.0,
     })
 }

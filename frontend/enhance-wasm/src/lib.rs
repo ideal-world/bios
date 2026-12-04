@@ -27,6 +27,10 @@ pub async fn main(service_url: &str, config: JsValue) -> Result<(), JsValue> {
     Ok(())
 }
 
+fn is_refresh_request(method: &str, uri: &str) -> bool {
+    method.eq_ignore_ascii_case("post") && uri.split('?').next().unwrap_or_default().trim_start_matches('/') == "iam/cp/token/refresh"
+}
+
 #[wasm_bindgen]
 /// uri: path?query eg. /iam/ct/xxx?q=1
 pub fn on_before_request(method: &str, uri: &str, body: JsValue, headers: JsValue, ignore_token: JsValue) -> Result<JsValue, JsValue> {
@@ -44,7 +48,9 @@ pub fn on_before_request(method: &str, uri: &str, body: JsValue, headers: JsValu
     } else {
         mini_tardis::serde::jsvalue_to_obj::<bool>(ignore_token)?
     };
-    if !ignore_token {
+    if is_refresh_request(method, uri) {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case(BIOS_TOKEN));
+    } else if !ignore_token {
         if let Some(token) = modules::token_process::get_token()? {
             headers.insert(BIOS_TOKEN.to_string(), token);
         }
@@ -94,7 +100,9 @@ pub fn on_response_success(method: &str, uri: &str, body: JsValue) -> Result<(),
     let spec_opt = {
         let config = STABLE_CONFIG.read().unwrap();
         let config = config.as_ref().unwrap();
-        if config.login_req_method.to_lowercase() == method.to_lowercase() && config.login_req_paths.iter().any(|u| uri.starts_with(u)) {
+        if is_refresh_request(method, &uri) {
+            4
+        } else if config.login_req_method.to_lowercase() == method.to_lowercase() && config.login_req_paths.iter().any(|u| uri.starts_with(u)) {
             1
         } else if config.logout_req_method.to_lowercase() == method.to_lowercase() && uri.starts_with(&config.logout_req_path) {
             2
@@ -105,13 +113,12 @@ pub fn on_response_success(method: &str, uri: &str, body: JsValue) -> Result<(),
         }
     };
     match spec_opt {
-        1 => {
-            if let Ok(body) = js_sys::Reflect::get(&body, &"token".into()) {
-                let token = body.as_string().unwrap();
-                modules::token_process::set_token(&token)?;
+        1 | 4 => {
+            let token = js_sys::Reflect::get(&body, &"token".into())?.as_string().ok_or_else(|| JsError::new("Missing login token"))?;
+            let refresh_token = js_sys::Reflect::get(&body, &"refresh_token".into())?.as_string();
+            modules::token_process::set_token(&token, refresh_token, spec_opt == 1)?;
+            if spec_opt == 1 {
                 modules::double_auth_process::remove_latest_authed()?;
-            } else {
-                return Err(JsValue::from(JsError::new("Body format error.")));
             }
         }
         2 => {
@@ -139,4 +146,38 @@ pub fn decrypt(encrypt_text: &str) -> Result<String, JsValue> {
 #[wasm_bindgen]
 pub fn get_token() -> Result<String, JsValue> {
     Ok(modules::token_process::get_token()?.unwrap_or_default())
+}
+
+#[wasm_bindgen]
+pub fn get_refresh_token() -> String {
+    constants::SESSION_CONFIG.read().unwrap().as_ref().and_then(|session| session.refresh_token.clone()).unwrap_or_default()
+}
+
+#[wasm_bindgen]
+pub fn get_login_id() -> String {
+    constants::SESSION_CONFIG.read().unwrap().as_ref().and_then(|session| session.login_id.clone()).unwrap_or_default()
+}
+
+#[wasm_bindgen]
+pub fn clear_login_session() -> Result<(), JsValue> {
+    modules::token_process::remove_token()?;
+    modules::double_auth_process::remove_latest_authed()?;
+    Ok(())
+}
+
+/// Re-read the saved pair after acquiring a browser-wide refresh lock.
+#[wasm_bindgen]
+pub fn sync_login_session() -> Result<(), JsValue> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let window = web_sys::window().ok_or_else(|| JsError::new("Missing window"))?;
+        let storage = if constants::get_strict_security_mode()? { window.session_storage()? } else { window.local_storage()? };
+        let Some(storage) = storage else { return Ok(()) };
+        if let Some(value) = storage.get_item(constants::BIOS_SESSION_CONFIG)? {
+            let decoded = modules::crypto_process::simple_decrypt(&value)?;
+            let session = mini_tardis::serde::str_to_obj(&decoded)?;
+            *constants::SESSION_CONFIG.write().unwrap() = Some(session);
+        }
+    }
+    Ok(())
 }

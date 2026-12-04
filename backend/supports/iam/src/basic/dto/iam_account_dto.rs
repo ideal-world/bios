@@ -293,6 +293,9 @@ pub struct IamAccountInfoResp {
     pub account_id: String,
     pub account_name: String,
     pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[oai(skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
     pub access_token: Option<String>,
     pub roles: HashMap<String, String>,
     pub groups: HashMap<String, String>,

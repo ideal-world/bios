@@ -1,0 +1,162 @@
+use bios_auth::{
+    dto::auth_kernel_dto::AuthReq,
+    serv::{auth_kernel_serv, auth_res_serv},
+};
+use bios_basic::test::init_test_container::postgres_custom;
+use bios_iam::basic::dto::iam_cert_dto::IamContextFetchReq;
+use bios_iam::basic::serv::iam_key_cache_serv::IamIdentCacheServ;
+use bios_iam::console_passport::api::iam_cp_cert_api::IamCpCertApi;
+use bios_iam::{iam_config::IamConfig, iam_constants};
+use tardis::basic::result::TardisResult;
+use tardis::serde_json::{json, Value};
+use tardis::test::test_container::TardisTestContainer;
+use tardis::testcontainers::{
+    core::{IntoContainerPort, WaitFor},
+    runners::AsyncRunner,
+    GenericImage, ImageExt,
+};
+use tardis::web::poem::{http::Method, Body, Endpoint, EndpointExt, Request, Route};
+use tardis::web::poem_openapi::OpenApiService;
+use tardis::web::uniform_error_mw::UniformError;
+use tardis::{tokio, TardisFuns};
+
+async fn request(method: Method, path: &str, body: &Value) -> TardisResult<Value> {
+    let app = Route::new().nest("/iam", OpenApiService::new(IamCpCertApi, "login", "1")).with(UniformError);
+    let request = Request::builder().method(method).uri(path.parse().unwrap()).header("Content-Type", "application/json").body(Body::from_json(body).unwrap());
+    Ok(app.get_response(request).await.into_body().into_json().await.unwrap())
+}
+
+async fn enable(enabled: bool) -> TardisResult<()> {
+    let mut config = TardisFuns::clone_config();
+    config.cs.get_mut("iam").unwrap()["login_refresh_token_enabled"] = json!(enabled);
+    TardisFuns::hot_reload(config).await
+}
+
+async fn refresh(secret: &Value) -> TardisResult<Value> {
+    request(Method::POST, "/iam/cp/token/refresh", &json!({"refresh_token": secret})).await
+}
+
+#[tokio::test]
+#[ignore = "requires Docker for isolated PostgreSQL, Redis and RabbitMQ"]
+async fn passport_refresh_lifecycle() -> TardisResult<()> {
+    Box::pin(lifecycle()).await
+}
+
+async fn lifecycle() -> TardisResult<()> {
+    let redis = GenericImage::new("redis", "5.0")
+        .with_exposed_port(6379.tcp())
+        .with_wait_for(WaitFor::message_on_stdout("Ready to accept connections"))
+        .with_cmd([
+            "redis-server",
+            "--rename-command",
+            "EVAL",
+            "",
+            "--rename-command",
+            "EVALSHA",
+            "",
+            "--rename-command",
+            "SCRIPT",
+            "",
+        ])
+        .start()
+        .await?;
+    let db = postgres_custom(None).await?;
+    let mq = TardisTestContainer::rabbit_custom().await?;
+    let cache_port = redis.get_host_port_ipv4(6379).await?;
+    let db_port = db.get_host_port_ipv4(5432).await?;
+    let mq_port = mq.get_host_port_ipv4(5672).await?;
+    std::env::set_var("TARDIS_FW.CACHE.URL", format!("redis://127.0.0.1:{cache_port}/0"));
+    std::env::set_var("TARDIS_FW.DB.URL", format!("postgres://postgres:123456@127.0.0.1:{db_port}/test"));
+    std::env::set_var("TARDIS_FW.MQ.URL", format!("amqp://guest:guest@127.0.0.1:{mq_port}/%2f"));
+    TardisFuns::init(Some("tests/config")).await?;
+    let commands: Vec<Option<String>> =
+        tardis::cache::cmd("COMMAND").arg("INFO").arg(&["EVAL", "EVALSHA", "SCRIPT"]).query_async(&mut iam_constants::get_tardis_inst().cache().cmd().await?).await?;
+    assert_eq!(commands, [None, None, None]);
+    let (ak, sk) = Box::pin(bios_iam::iam_initializer::init_db(iam_constants::get_tardis_inst())).await?.unwrap();
+    let credentials = json!({"ak":ak, "sk":sk});
+    let login = || request(Method::PUT, "/iam/cp/login/userpwd", &credentials);
+    let legacy = login().await?;
+    assert_eq!(legacy["code"], "200");
+    assert!(legacy["data"].get("refresh_token").is_none());
+
+    enable(true).await?;
+    let mut custom_prefixes = TardisFuns::clone_config();
+    custom_prefixes.cs.get_mut("iam").unwrap()["cache_key_login_session_"] = json!("test:login:session:");
+    custom_prefixes.cs.get_mut("iam").unwrap()["cache_key_login_access_"] = json!("test:login:access:");
+    TardisFuns::hot_reload(custom_prefixes).await?;
+    let funs = iam_constants::get_tardis_inst();
+    let config = funs.conf::<IamConfig>();
+    let login_data = login().await?["data"].clone();
+    let token = login_data["token"].as_str().unwrap();
+    let secret = &login_data["refresh_token"];
+    let session_key = format!("{}{}", config.cache_key_login_session_, &secret.as_str().unwrap()[..32]);
+    let access_index = format!("{}{token}", config.cache_key_login_access_);
+    assert_eq!(funs.cache().get(&access_index).await?.as_deref(), Some(session_key.as_str()));
+    assert!(funs.cache().get(&session_key).await?.is_some());
+    let context = |token: &str| IamContextFetchReq {
+        token: token.into(),
+        app_id: None,
+    };
+    assert!(IamIdentCacheServ::get_context(&context(secret.as_str().unwrap()), &funs).await.is_err());
+    auth_res_serv::init_res()?;
+    let mut gateway = AuthReq {
+        scheme: "https".into(),
+        method: "POST".into(),
+        host: "gateway".into(),
+        port: 443,
+        path: "iam/cp/token/refresh".into(),
+        headers: Default::default(),
+        query: Default::default(),
+        body: Some(json!({"refresh_token":secret}).to_string()),
+    };
+    assert!(auth_kernel_serv::auth(&mut gateway, false).await?.e.is_none());
+    gateway.headers.insert("Bios-Token".into(), secret.as_str().unwrap().into());
+    assert!(auth_kernel_serv::auth(&mut gateway, false).await?.e.is_some());
+    funs.cache().del(&format!("{}{token}", config.cache_key_token_info_)).await?;
+    enable(false).await?;
+    assert_ne!(refresh(secret).await?["code"], "200");
+
+    enable(true).await?;
+    let pair = refresh(secret).await?;
+    assert_eq!(pair["code"], "200");
+    let new_token = pair["data"]["token"].as_str().unwrap();
+    let next = &pair["data"]["refresh_token"];
+    assert_ne!(next, secret);
+    assert_eq!(
+        funs.cache().get(&format!("{}{new_token}", config.cache_key_login_access_)).await?.as_deref(),
+        Some(session_key.as_str())
+    );
+    gateway.headers.insert("Bios-Token".into(), new_token.into());
+    assert!(auth_kernel_serv::auth(&mut gateway, false).await?.e.is_none());
+    assert_eq!(
+        IamIdentCacheServ::get_context(&context(new_token), &funs).await?.owner,
+        login_data["account_id"].as_str().unwrap()
+    );
+    assert_ne!(refresh(secret).await?["code"], "200");
+    assert_eq!(refresh(next).await?["code"], "200");
+
+    let data = login().await?["data"].clone();
+    let token = data["token"].as_str().unwrap();
+    funs.cache().del(&format!("{}{token}", config.cache_key_token_info_)).await?;
+    IamIdentCacheServ::delete_token_by_token(token, None, &funs).await?;
+    assert_ne!(refresh(&data["refresh_token"]).await?["code"], "200");
+
+    let data = login().await?["data"].clone();
+    let (left, right) = tokio::join!(refresh(&data["refresh_token"]), refresh(&data["refresh_token"]));
+    assert_ne!(left?["code"] == "200", right?["code"] == "200");
+    let data = login().await?["data"].clone();
+    let token = data["token"].as_str().unwrap();
+    let index = format!("{}{token}", config.cache_key_login_access_);
+    let session_key = funs.cache().get(&index).await?.unwrap();
+    IamIdentCacheServ::delete_tokens_and_contexts_by_account_id(data["account_id"].as_str().unwrap(), None, &funs).await?;
+    assert_ne!(refresh(&data["refresh_token"]).await?["code"], "200");
+    assert!(funs.cache().get(&index).await?.is_none());
+    assert!(funs.cache().get(&session_key).await?.is_none());
+    let mut short = TardisFuns::clone_config();
+    short.cs.get_mut("iam").unwrap()["login_refresh_token_ttl_sec"] = json!(1);
+    TardisFuns::hot_reload(short).await?;
+    let short_lived = login().await?["data"].clone();
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    assert_eq!(refresh(&short_lived["refresh_token"]).await?["code"], "401");
+    Ok(())
+}

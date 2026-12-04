@@ -1,4 +1,5 @@
 use std::fmt::Debug;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
 
 use bios_sdk_invoke::invoke_config::InvokeConfig;
@@ -28,6 +29,10 @@ pub struct IamConfig {
     // token -> (token_kind, account_id)
     // accessToken(token_kind = TokenOauth2) -> (token_kind, rel_iam_item_id, ak, SetCateIds)
     pub cache_key_token_info_: String,
+    /// Redis key prefix for login refresh sessions.
+    pub cache_key_login_session_: String,
+    /// Redis key prefix for access-token-to-login-session indexes.
+    pub cache_key_login_access_: String,
     // 第三方 Provider token 缓存 key 前缀，完整 key 为 `{prefix}{supplier}:{account_id}`
     pub cache_key_oauth2_provider_token_: String,
     // ak -> (sk,tenant_id,[appid])
@@ -111,6 +116,13 @@ pub struct IamConfig {
 
     pub gateway_openapi_path: String,
     pub crypto_pri_key: String,
+
+    /// Allow interactive logins to issue and exchange refresh tokens.
+    pub login_refresh_token_enabled: bool,
+    /// Absolute refresh lifetime, measured from login (seconds).
+    pub login_refresh_token_ttl_sec: u32,
+    /// Maximum Redis transaction attempts for login sessions; must be positive.
+    pub login_refresh_max_attempts: NonZeroUsize,
 
     // OAuth2 相关配置
     pub oauth2_auth_code_expire_sec: u32,
@@ -236,6 +248,8 @@ impl Default for IamConfig {
             platform_apps_tree_root_id: String::new(),
             platform_apps_tree_root_name: "平台".to_string(),
             cache_key_token_info_: "iam:cache:token:info:".to_string(),
+            cache_key_login_session_: "iam:login:session:".to_string(),
+            cache_key_login_access_: "iam:login:access:".to_string(),
             cache_key_oauth2_provider_token_: "iam:cache:oauth2:provider_token:".to_string(),
             cache_key_aksk_info_: "iam:cache:aksk:info:".to_string(),
             cache_key_account_rel_: "iam:cache:account:rel:".to_string(),
@@ -293,6 +307,10 @@ impl Default for IamConfig {
             cache_key_gateway_rule_info_: "sg:plugin:".to_string(),
             gateway_openapi_path: "/op-api".to_string(),
             vcode_cd_in_sec: crate::iam_constants::DEFAULT_V_CODE_CD_IN_SEC,
+
+            login_refresh_token_enabled: false,
+            login_refresh_token_ttl_sec: 7 * 24 * 3600,
+            login_refresh_max_attempts: NonZeroUsize::new(8).unwrap(),
 
             // OAuth2 默认配置
             oauth2_auth_code_expire_sec: 600,                      // 10分钟
@@ -466,5 +484,37 @@ impl IamBasicConfigApi for TardisFunsInst {
 
     fn iam_basic_role_project_read_id(&self) -> String {
         IamBasicInfoManager::get_config(|conf| conf.role_project_read_id.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::IamConfig;
+    use tardis::serde_json::{from_value, json};
+
+    #[test]
+    fn login_refresh_max_attempts_configuration() {
+        let default: IamConfig = from_value(json!({})).unwrap();
+        assert_eq!(default.login_refresh_max_attempts.get(), 8);
+
+        let configured: IamConfig = from_value(json!({"login_refresh_max_attempts": 2})).unwrap();
+        assert_eq!(configured.login_refresh_max_attempts.get(), 2);
+
+        assert!(from_value::<IamConfig>(json!({"login_refresh_max_attempts": 0})).is_err());
+    }
+
+    #[test]
+    fn login_refresh_key_prefix_configuration() {
+        let default: IamConfig = from_value(json!({})).unwrap();
+        assert_eq!(default.cache_key_login_session_, "iam:login:session:");
+        assert_eq!(default.cache_key_login_access_, "iam:login:access:");
+
+        let configured: IamConfig = from_value(json!({
+            "cache_key_login_session_": "custom:session:",
+            "cache_key_login_access_": "custom:access:"
+        }))
+        .unwrap();
+        assert_eq!(configured.cache_key_login_session_, "custom:session:");
+        assert_eq!(configured.cache_key_login_access_, "custom:access:");
     }
 }

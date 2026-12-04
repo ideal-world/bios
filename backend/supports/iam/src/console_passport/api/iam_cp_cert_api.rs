@@ -11,6 +11,7 @@ use tardis::web::poem_openapi::{param::Path, payload::Json};
 use tardis::web::web_resp::{TardisApiResult, TardisResp, Void};
 use tardis::TardisFuns;
 
+use crate::basic::dto::iam_cert_dto::{IamLoginRefreshReq, IamLoginRefreshResp};
 use crate::basic::dto::iam_account_dto::{IamAccountInfoResp, IamAccountInfoWithUserPwdAkResp, IamCpUserPwdBindResp};
 use crate::basic::dto::iam_cert_dto::{
     IamCertGenericValidateSkReq, IamCertMailVCodeActivateReq, IamCertMailVCodeAddReq, IamCertPhoneVCodeAddReq, IamCertPhoneVCodeBindReq, IamCertPwdNewReq, IamCertUserNameNewReq,
@@ -25,6 +26,7 @@ use crate::basic::serv::iam_cert_mail_vcode_serv::IamCertMailVCodeServ;
 use crate::basic::serv::iam_cert_oauth2_serv::IamCertOAuth2Serv;
 use crate::basic::serv::iam_cert_phone_vcode_serv::IamCertPhoneVCodeServ;
 use crate::basic::serv::iam_cert_serv::IamCertServ;
+use crate::basic::serv::iam_login_refresh_serv;
 use crate::basic::serv::iam_cert_token_serv::IamCertTokenServ;
 use crate::basic::serv::iam_cert_user_pwd_serv::IamCertUserPwdServ;
 use crate::basic::serv::iam_key_cache_serv::IamIdentCacheServ;
@@ -160,6 +162,13 @@ impl IamCpCertApi {
             ctx.execute_task().await?;
         }
         TardisResp::ok(resp?)
+    }
+
+    /// Exchange a login refresh token. This route authenticates the request body.
+    #[oai(path = "/token/refresh", method = "post")]
+    async fn refresh_login_token(&self, req: Json<IamLoginRefreshReq>) -> TardisApiResult<IamLoginRefreshResp> {
+        let funs = iam_constants::get_tardis_inst();
+        TardisResp::ok(iam_login_refresh_serv::exchange(&req.refresh_token, &funs).await?)
     }
 
     /// Logout By Token
@@ -611,6 +620,7 @@ impl IamCpCertApi {
         };
         // 以目标租户维度刷新 Redis 账号上下文，token 保持不变
         let resp = IamCertServ::package_tardis_account_context_and_resp(&account_id, &target_tenant_id, switch_req.0.token.clone(), None, &funs, &target_ctx).await?;
+        iam_login_refresh_serv::switch_tenant(&switch_req.0.token, &target_tenant_id, &funs).await?;
         target_ctx.execute_task().await?;
         TardisResp::ok(resp)
     }

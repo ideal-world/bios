@@ -1,4 +1,12 @@
 [cs]
+[csm.iam]
+login_refresh_token_enabled = false
+login_refresh_token_ttl_sec = 604800
+# Maximum attempts for a login session Redis transaction (must be positive).
+login_refresh_max_attempts = 8
+# Keep prefixes stable: changing them can break access to or revocation of existing sessions.
+cache_key_login_session_ = "iam:login:session:"
+cache_key_login_access_ = "iam:login:access:"
 [csm.iam.rbum]
 set_cate_sys_code_node_len = 4
 [csm.auth]

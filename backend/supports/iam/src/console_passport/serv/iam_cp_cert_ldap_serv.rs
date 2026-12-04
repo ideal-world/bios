@@ -43,6 +43,7 @@ impl IamCpCertLdapServ {
             }
         } else {
             let iam_account_info_resp = IamAccountInfoResp {
+                refresh_token: None,
                 account_id: "".to_string(),
                 account_name: "".to_string(),
                 token: "".to_string(),

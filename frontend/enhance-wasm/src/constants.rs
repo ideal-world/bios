@@ -69,5 +69,9 @@ pub(crate) struct StableConfig {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct SessionConfig {
     pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_id: Option<String>,
     pub double_auth_last_time: f64,
 }
