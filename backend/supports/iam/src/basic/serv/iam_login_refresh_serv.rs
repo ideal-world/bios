@@ -10,7 +10,7 @@ use tardis::{TardisFuns, TardisFunsInst};
 use super::{iam_account_serv::IamAccountServ, iam_cert_serv::IamCertServ, iam_key_cache_serv::IamIdentCacheServ, iam_tenant_serv::IamTenantServ};
 use crate::basic::dto::{iam_cert_dto::IamLoginRefreshResp, iam_filer_dto::IamAccountFilterReq};
 use crate::iam_config::IamConfig;
-use crate::iam_constants::IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX;
+use crate::iam_constants::{self, IAM_OAUTH2_TOKEN_META_CACHE_KEY_PREFIX};
 use crate::iam_enumeration::{IamAccountStatusKind, IamCertTokenKind};
 
 #[derive(Serialize, Deserialize)]
@@ -159,13 +159,18 @@ pub(crate) async fn exchange(secret: &str, funs: &TardisFunsInst) -> TardisResul
         }
         let slots = format!("{}{}", config.cache_key_account_rel_, session.account);
         let context_key = format!("{}{}", config.cache_key_account_info_, session.account);
+        let context_field = match iam_constants::parse_token_info(&session.info).tenant_id {
+            Some(tenant) if tenant == session.tenant => iam_constants::account_tenant_context_field(tenant),
+            Some(_) => return Err(invalid()),
+            None => String::new(),
+        };
         // Perform DB checks outside the watched connection, then compare both snapshots.
-        let context_data = funs.cache().hget(&context_key, "").await?.ok_or_else(invalid)?;
+        let context_data = funs.cache().hget(&context_key, &context_field).await?.ok_or_else(invalid)?;
         validate_account(&session, &context_data, funs).await?;
         let mut conn = funs.cache().cmd().await?;
         watch(&mut conn, &[&key, &slots, &context_key]).await?;
         let (current, slot, context): (Option<String>, Option<String>, Option<String>) =
-            cache::pipe().get(&key).hget(&slots, &session.access).hget(&context_key, "").query_async(&mut conn).await?;
+            cache::pipe().get(&key).hget(&slots, &session.access).hget(&context_key, &context_field).query_async(&mut conn).await?;
         if current.as_deref() != Some(&encoded) || context.as_deref() != Some(&context_data) {
             continue;
         }
@@ -194,25 +199,41 @@ pub(crate) async fn exchange(secret: &str, funs: &TardisFunsInst) -> TardisResul
 
 pub(crate) async fn switch_tenant(access: &str, tenant: &str, funs: &TardisFunsInst) -> TardisResult<()> {
     let config = funs.conf::<IamConfig>();
-    if !config.login_refresh_token_enabled {
-        return Ok(());
-    }
     let index = format!("{}{access}", config.cache_key_login_access_);
     let access_key = format!("{}{access}", config.cache_key_token_info_);
     for _ in 0..config.login_refresh_max_attempts.get() {
         let mut conn = funs.cache().cmd().await?;
-        watch(&mut conn, &[&index, &access_key]).await?;
-        let Some(key): Option<String> = conn.get(&index).await? else { return Ok(()) };
-        watch(&mut conn, &[&key]).await?;
-        let Some(encoded): Option<String> = conn.get(&key).await? else { return Ok(()) };
-        let mut session: Session = TardisFuns::json.str_to_obj(&encoded)?;
-        if session.access != access {
+        if config.login_refresh_token_enabled {
+            watch(&mut conn, &[&index, &access_key]).await?;
+        } else {
+            watch(&mut conn, &[&access_key]).await?;
+        }
+        let ((seconds, micros), info, ttl): ((i64, i64), Option<String>, i64) = cache::pipe().cmd("TIME").get(&access_key).pttl(&access_key).query_async(&mut conn).await?;
+        let info = info.ok_or_else(invalid)?;
+        if ttl <= 0 && ttl != -1 {
             return Err(invalid());
         }
-        session.info = conn.get::<_, Option<String>>(&access_key).await?.ok_or_else(invalid)?;
-        session.tenant = tenant.into();
+        let parts = iam_constants::parse_token_info(&info);
+        let new_info = iam_constants::build_token_info(parts.token_kind, parts.account_id, parts.renewal_expire_sec, Some(tenant));
         let mut tx = cache::pipe();
-        set_until(tx.atomic(), &key, &TardisFuns::json.obj_to_string(&session)?, session.expires_at_ms);
+        tx.atomic().set(&access_key, &new_info).ignore();
+        if ttl > 0 {
+            tx.cmd("PEXPIREAT").arg(&access_key).arg(seconds * 1000 + micros / 1000 + ttl).ignore();
+        }
+        if config.login_refresh_token_enabled {
+            if let Some(key) = conn.get::<_, Option<String>>(&index).await? {
+                watch(&mut conn, &[&key]).await?;
+                if let Some(encoded) = conn.get::<_, Option<String>>(&key).await? {
+                    let mut session: Session = TardisFuns::json.str_to_obj(&encoded)?;
+                    if session.access != access {
+                        return Err(invalid());
+                    }
+                    session.info = new_info;
+                    session.tenant = tenant.into();
+                    set_until(&mut tx, &key, &TardisFuns::json.obj_to_string(&session)?, session.expires_at_ms);
+                }
+            }
+        }
         if commit(&tx, &mut conn).await? {
             return Ok(());
         }
@@ -264,6 +285,18 @@ pub(crate) async fn revoke(access: &str, funs: &TardisFunsInst) -> TardisResult<
         }
     }
     Err(contention())
+}
+
+pub(crate) async fn tenant_for_access(access: &str, funs: &TardisFunsInst) -> TardisResult<Option<String>> {
+    let config = funs.conf::<IamConfig>();
+    if !config.login_refresh_token_enabled {
+        return Ok(None);
+    }
+    let index = format!("{}{access}", config.cache_key_login_access_);
+    let Some(key) = funs.cache().get(&index).await? else { return Ok(None) };
+    let Some(encoded) = funs.cache().get(&key).await? else { return Ok(None) };
+    let session: Session = TardisFuns::json.str_to_obj(&encoded)?;
+    Ok(Some(session.tenant))
 }
 
 pub(crate) async fn revoke_account(account: &str, funs: &TardisFunsInst) -> TardisResult<()> {

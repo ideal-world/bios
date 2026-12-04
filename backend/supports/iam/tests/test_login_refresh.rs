@@ -36,6 +36,27 @@ async fn refresh(secret: &Value) -> TardisResult<Value> {
     request(Method::POST, "/iam/cp/token/refresh", &json!({"refresh_token": secret})).await
 }
 
+async fn rebind_expiry_checks() -> TardisResult<()> {
+    let funs = iam_constants::get_tardis_inst();
+    let config = funs.conf::<IamConfig>();
+    let key = format!("{}rebind-expiring", config.cache_key_token_info_);
+    let _: () = tardis::cache::cmd("SET").arg(&key).arg("TokenDefault,account").arg("PX").arg(900).query_async(&mut funs.cache().cmd().await?).await?;
+    IamIdentCacheServ::rebind_token_tenant("rebind-expiring", "tenant", &funs).await?;
+    let ttl: i64 = tardis::cache::cmd("PTTL").arg(&key).query_async(&mut funs.cache().cmd().await?).await?;
+    assert!(ttl > 0 && ttl <= 900);
+    assert_eq!(funs.cache().get(&key).await?.as_deref(), Some("TokenDefault,account,,tenant"));
+    funs.cache().del(&key).await?;
+    assert!(IamIdentCacheServ::rebind_token_tenant("rebind-expiring", "tenant", &funs).await.is_err());
+    assert!(!funs.cache().exists(&key).await?);
+
+    funs.cache().set(&key, "TokenDefault,account").await?;
+    IamIdentCacheServ::rebind_token_tenant("rebind-expiring", "tenant", &funs).await?;
+    let ttl: i64 = tardis::cache::cmd("PTTL").arg(&key).query_async(&mut funs.cache().cmd().await?).await?;
+    assert_eq!(ttl, -1);
+    funs.cache().del(&key).await?;
+    Ok(())
+}
+
 async fn legacy_lifecycle(legacy: &Value, credentials: &Value) -> TardisResult<()> {
     let funs = iam_constants::get_tardis_inst();
     let config = funs.conf::<IamConfig>();
@@ -131,6 +152,7 @@ async fn lifecycle() -> TardisResult<()> {
     assert_eq!(legacy["code"], "200");
     assert!(legacy["data"].get("refresh_token").is_none());
     Box::pin(legacy_lifecycle(&legacy, &credentials)).await?;
+    Box::pin(rebind_expiry_checks()).await?;
     let funs = iam_constants::get_tardis_inst();
     enable(true).await?;
     let mut custom_prefixes = TardisFuns::clone_config();
@@ -145,6 +167,11 @@ async fn lifecycle() -> TardisResult<()> {
     let access_index = format!("{}{token}", config.cache_key_login_access_);
     assert_eq!(funs.cache().get(&access_index).await?.as_deref(), Some(session_key.as_str()));
     assert!(funs.cache().get(&session_key).await?.is_some());
+    IamIdentCacheServ::rebind_token_tenant(token, "other-tenant", &funs).await?;
+    let rebound: Value = tardis::serde_json::from_str(&funs.cache().get(&session_key).await?.unwrap()).unwrap();
+    assert_eq!(rebound["tenant"], "other-tenant");
+    assert_eq!(iam_constants::parse_token_info(rebound["info"].as_str().unwrap()).tenant_id, Some("other-tenant"));
+    IamIdentCacheServ::rebind_token_tenant(token, "", &funs).await?;
     let context = |token: &str| IamContextFetchReq {
         token: token.into(),
         app_id: None,
@@ -169,7 +196,18 @@ async fn lifecycle() -> TardisResult<()> {
     assert_ne!(refresh(secret).await?["code"], "200");
 
     enable(true).await?;
+    let account = login_data["account_id"].as_str().unwrap();
+    let context_key = format!("{}{account}", config.cache_key_account_info_);
+    let legacy_context = funs.cache().hget(&context_key, "").await?.unwrap();
+    funs.cache()
+        .hset(
+            &context_key,
+            "",
+            &json!({"owner": account, "own_paths": "other-tenant", "roles": [], "groups": []}).to_string(),
+        )
+        .await?;
     let pair = refresh(secret).await?;
+    funs.cache().hset(&context_key, "", &legacy_context).await?;
     assert_eq!(pair["code"], "200");
     let new_token = pair["data"]["token"].as_str().unwrap();
     let next = &pair["data"]["refresh_token"];
